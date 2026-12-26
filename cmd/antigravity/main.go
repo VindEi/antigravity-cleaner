@@ -23,7 +23,7 @@ import (
 	"github.com/dalroot/antigravity-cleaner/pkg/updater"
 )
 
-const Version = "5.7.1"
+const Version = "5.8.0"
 
 func init() {
 	patcher.RegisterPostInstallHook(func(logger patcher.LogFunc) {
@@ -230,6 +230,25 @@ func openTerminalURL(target string) {
 	_ = cmd.Start()
 }
 
+func applyPatchOptionFlags(args []string) []string {
+	var remaining []string
+	for _, a := range args {
+		switch a {
+		case "--no-ui":
+			_ = os.Setenv("AG_CLEANER_NO_UI", "1")
+		case "--no-panel":
+			_ = os.Setenv("AG_CLEANER_NO_PANEL", "1")
+		case "--no-account-popover":
+			_ = os.Setenv("AG_CLEANER_NO_ACCOUNT_POPOVER", "1")
+		case "--wsl":
+			_ = os.Setenv("AGC_INCLUDE_STOPPED_WSL", "1")
+		default:
+			remaining = append(remaining, a)
+		}
+	}
+	return remaining
+}
+
 func clearScreen() {
 	fmt.Print("\033[H\033[2J")
 }
@@ -276,11 +295,13 @@ func handleSubcommand(cmd string, args []string) {
 	case "schedule-status":
 		fmt.Println(patcher.GetAutoRepairScheduleStatus())
 	case "autofix", "fix":
+		applyPatchOptionFlags(args)
 		runQuickAutoFix()
 	case "patch":
+		remaining := applyPatchOptionFlags(args)
 		target := "all"
-		if len(args) > 0 {
-			target = args[0]
+		if len(remaining) > 0 {
+			target = remaining[0]
 		}
 		switch target {
 		case "manager", "core":
@@ -292,6 +313,8 @@ func handleSubcommand(cmd string, args []string) {
 			_, _ = patcher.PatchVsCodeExtension("")
 			_, _ = patcher.PatchAsarZeroLog("")
 			_, _ = patcher.PatchAsarMultiAccount("")
+			_, _ = patcher.PatchAsarRemoteSSH("")
+			_, _ = patcher.PatchRemoteServerLanguageServers()
 			_, _ = proxy.GenerateNoTunDesktopLauncher("")
 			_, _ = proxy.ConfigureEditorProxies("")
 			_, _ = proxy.ConfigureAgyShellProxy()
@@ -407,6 +430,7 @@ func printUsage() {
 		"  report           Generate and copy full diagnostic report for support\n" +
 		"  update           Check GitHub for latest releases and self-update\n" +
 		"  patch [all|core] Apply multi-target bytecode and interface unlocks\n" +
+		"                   Flags: --no-ui | --no-panel | --no-account-popover | --wsl\n" +
 		"  launch           Start Antigravity with injected smart No-TUN proxy\n" +
 		"  clean            Surgically flush rate-limit and poisoned geo tokens\n" +
 		"  quota            Live real-time monitor for Google Gemini Pro credits & reset timer\n" +
@@ -550,6 +574,13 @@ func runQuickAutoFix() {
 	} else {
 		ui.PrintStatus("OK", "In-App Account Switcher", res)
 	}
+	if sshChanged, sshErr := patcher.PatchAsarRemoteSSH(""); sshErr != nil {
+		if !strings.Contains(sshErr.Error(), "not found") {
+			ui.PrintStatus("WARN", "Remote SSH Bootstrap", fmt.Sprintf("%v (close Antigravity completely and retry)", sshErr))
+		}
+	} else if sshChanged {
+		ui.PrintStatus("OK", "Remote SSH Bootstrap", "Injected auto-unlock hook into dist/remote/bootstrapScript.js")
+	}
 
 	fmt.Println()
 	fmt.Println(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#00F0FF")).Render("  Step 2: Smart Proxy & Desktop Launcher Setup..."))
@@ -683,6 +714,11 @@ func runPatchIde() {
 		ui.PrintStatus("WARN", "In-App Account Switcher", err.Error())
 	} else {
 		ui.PrintStatus("OK", "In-App Account Switcher", res)
+	}
+	if sshChanged, sshErr := patcher.PatchAsarRemoteSSH(""); sshErr != nil {
+		ui.PrintStatus("WARN", "Remote SSH Bootstrap", sshErr.Error())
+	} else if sshChanged {
+		ui.PrintStatus("OK", "Remote SSH Bootstrap", "Injected auto-unlock hook into dist/remote/bootstrapScript.js")
 	}
 }
 

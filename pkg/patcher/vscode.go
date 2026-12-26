@@ -111,10 +111,6 @@ func PatchVsCodeExtension(extPath string) (string, error) {
 	}
 
 	targets := FindAllVsCodeExtensions()
-	if len(targets) == 0 {
-		return "", fmt.Errorf("VS Code extension google.google-antigravity not found")
-	}
-
 	var results []string
 	var errs []string
 	for _, target := range targets {
@@ -126,6 +122,19 @@ func PatchVsCodeExtension(extPath string) (string, error) {
 		}
 	}
 
+	// Always check and patch ~/.gemini/bin/agy (the VS Code extension's --hub backend),
+	// even if extension.js was already patched or no external extension folder was found yet.
+	home, _ := os.UserHomeDir()
+	if agyRes, agyErr := patchVSCodeAgyBackend(home); agyErr != nil {
+		errs = append(errs, agyErr.Error())
+	} else if agyRes != "" {
+		results = append(results, agyRes)
+	}
+
+	if len(targets) == 0 && len(results) == 0 && len(errs) == 0 {
+		return "", fmt.Errorf("VS Code extension google.google-antigravity not found")
+	}
+
 	if len(errs) > 0 {
 		return "", fmt.Errorf("extension patch failed (%s)", strings.Join(errs, "; "))
 	}
@@ -133,6 +142,25 @@ func PatchVsCodeExtension(extPath string) (string, error) {
 		return results[0], nil
 	}
 	return fmt.Sprintf("Patched %d VS Code / IDE extensions (%s)", len(results), strings.Join(results, ", ")), nil
+}
+
+// patchVSCodeAgyBackend unlocks ~/.gemini/bin/agy(.exe) used by the VS Code Antigravity extension (--hub).
+func patchVSCodeAgyBackend(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	var results []string
+	for _, binName := range []string{"agy", "agy.exe"} {
+		downloadedBin := filepath.Join(homeDir, ".gemini", "bin", binName)
+		if fi, err := os.Stat(downloadedBin); err == nil && !fi.IsDir() {
+			res, err := PatchSingleAgy(downloadedBin)
+			if err != nil {
+				return "", fmt.Errorf("%s: %w", downloadedBin, err)
+			}
+			results = append(results, res)
+		}
+	}
+	return strings.Join(results, "; "), nil
 }
 
 func patchSingleVsCodeExtension(extPath string) (string, error) {
@@ -180,15 +208,6 @@ func patchSingleVsCodeExtension(extPath string) (string, error) {
 
 	if err := AtomicWrite(extPath, []byte(patched)); err != nil {
 		return "", fmt.Errorf("failed to write patched extension.js: %w", err)
-	}
-
-	// Also patch ~/.gemini/bin/agy and agy.exe if it exists
-	home, _ := os.UserHomeDir()
-	for _, binName := range []string{"agy", "agy.exe"} {
-		downloadedBin := filepath.Join(home, ".gemini", "bin", binName)
-		if fi, err := os.Stat(downloadedBin); err == nil && !fi.IsDir() {
-			_, _ = PatchAgy(downloadedBin)
-		}
 	}
 
 	return fmt.Sprintf("Successfully patched VS Code extension %s (re-download guard + channel lock)", filepath.Base(filepath.Dir(extPath))), nil

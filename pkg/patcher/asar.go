@@ -33,10 +33,10 @@ var (
 	// asarUpdaterPatched: Anti-Update shield neutralizing silent background updates with exact same length (127 bytes)
 	asarUpdaterPatched = []byte("function initAutoUpdater(isHeadless, settingsService) {\n    return; // In dev mode (npm start), electron-updater skips checks because")
 
-	// asarUpdaterV239Target: electron-updater initialization in dist/updater.js for Antigravity v2.39.0+ (107 bytes)
-	asarUpdaterV239Target = []byte("function initAutoUpdater(isHeadless, settingsService) {\n    installingUpdate = false;\n    // In dev mode")
-	// asarUpdaterV239Patched: Anti-Update shield for v2.39.0+ with exact same length (107 bytes)
-	asarUpdaterV239Patched = []byte("function initAutoUpdater(isHeadless, settingsService) {\n    return;                  \n    // In dev mode")
+	// asarUpdaterV239Target: electron-updater initialization in dist/updater.js for Antigravity v2.39.0+ / v2.43.1+ (83 bytes)
+	asarUpdaterV239Target = []byte("function initAutoUpdater(isHeadless, settingsService) {\n    installingUpdate = false;")
+	// asarUpdaterV239Patched: Anti-Update shield for v2.39.0+ / v2.43.1+ with exact same length (83 bytes)
+	asarUpdaterV239Patched = []byte("function initAutoUpdater(isHeadless, settingsService) {\n    return;                  ")
 
 	updaterVariants = []struct {
 		target  []byte
@@ -62,6 +62,10 @@ func FindAntigravityAsar() string {
 		"/opt/Antigravity/resources/app.asar",
 		"/opt/antigravity-ide/resources/app.asar",
 		"/opt/Antigravity IDE/resources/app.asar",
+		"/snap/antigravity/current/resources/app.asar",
+		"/snap/antigravity/current/usr/share/antigravity/resources/app.asar",
+		"/var/lib/snapd/snap/antigravity/current/resources/app.asar",
+		"/var/lib/snapd/snap/antigravity/current/usr/share/antigravity/resources/app.asar",
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Antigravity", "resources", "app.asar"),
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Antigravity IDE", "resources", "app.asar"),
 		"/Applications/Antigravity.app/Contents/Resources/app.asar",
@@ -92,6 +96,19 @@ func PatchAsarZeroLog(asarPath string) (string, error) {
 
 	// Check if already patched
 	if bytes.Contains(data, asarConsolePatched) {
+		for _, v := range updaterVariants {
+			if idxUpdater := bytes.Index(data, v.target); idxUpdater != -1 && len(v.target) == len(v.patched) {
+				patched := make([]byte, len(data))
+				copy(patched, data)
+				copy(patched[idxUpdater:idxUpdater+len(v.patched)], v.patched)
+				if err := AtomicWrite(asarPath, patched); err != nil {
+					return "", fmt.Errorf("failed to update Anti-Update Shield in %s: %w", filepath.Base(asarPath), err)
+				}
+				neutralizeAppUpdateYml(asarPath)
+				_ = SyncAsarIntegrity(asarPath)
+				return fmt.Sprintf("Applied Anti-Update Shield to %s (Zero-Log already active)", filepath.Base(asarPath)), nil
+			}
+		}
 		return fmt.Sprintf("Already patched: %s (Zero-Log active)", filepath.Base(asarPath)), nil
 	}
 

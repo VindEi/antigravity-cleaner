@@ -704,3 +704,61 @@ func TestPatchAsarZeroLogWcvAudioStateNullGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestPatchAsarMultiAccountOptOutOptions(t *testing.T) {
+	dir := t.TempDir()
+	asarPath := filepath.Join(dir, "app.asar")
+	raw := buildRemoteSSHTestAsar(t, map[string][]byte{
+		"dist/main.js":    []byte("console.log('main');\n"),
+		"dist/preload.js": []byte("console.log('preload');\n"),
+	})
+	if err := os.WriteFile(asarPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default: both panel and popover enabled, plus remark-gfm hook.
+	res, err := PatchAsarMultiAccountWithOptions(asarPath, MultiAccountUIOptions{})
+	if err != nil {
+		t.Fatalf("default PatchAsarMultiAccountWithOptions failed: %v", err)
+	}
+	if !strings.Contains(res, "Successfully injected") {
+		t.Fatalf("unexpected msg: %s", res)
+	}
+
+	// 2. Disable only panel.
+	resPanelOff, err := PatchAsarMultiAccountWithOptions(asarPath, MultiAccountUIOptions{DisablePanel: true})
+	if err != nil {
+		t.Fatalf("DisablePanel failed: %v", err)
+	}
+	if !strings.Contains(resPanelOff, "panel disabled") {
+		t.Fatalf("expected panel disabled msg, got %q", resPanelOff)
+	}
+	b, _ := os.ReadFile(asarPath)
+	arch, _ := ParseAsar(b)
+	preload, _ := arch.ReadFile("dist/preload.js")
+	if !bytes.Contains(preload, []byte("const ENABLE_PANEL = false;")) || !bytes.Contains(preload, []byte("const ENABLE_ACC_POPOVER = true;")) {
+		t.Fatalf("expected ENABLE_PANEL=false and ENABLE_ACC_POPOVER=true in preload")
+	}
+	if !bytes.Contains(preload, []byte(remarkGfmPreloadStart)) {
+		t.Fatalf("expected remark-gfm hook present")
+	}
+
+	// 3. Disable all UI: strips multi-account UI completely while keeping remark-gfm intact.
+	resNoUI, err := PatchAsarMultiAccountWithOptions(asarPath, MultiAccountUIOptions{DisableAll: true})
+	if err != nil {
+		t.Fatalf("DisableAll failed: %v", err)
+	}
+	if !strings.Contains(resNoUI, "opt-out active") {
+		t.Fatalf("expected opt-out active msg, got %q", resNoUI)
+	}
+	b2, _ := os.ReadFile(asarPath)
+	arch2, _ := ParseAsar(b2)
+	main2, _ := arch2.ReadFile("dist/main.js")
+	preload2, _ := arch2.ReadFile("dist/preload.js")
+	if bytes.Contains(main2, []byte(multiAccountMainStart)) || bytes.Contains(preload2, []byte(multiAccountPreloadStart)) {
+		t.Fatalf("expected multi-account UI markers stripped when DisableAll=true")
+	}
+	if !bytes.Contains(preload2, []byte(remarkGfmPreloadStart)) {
+		t.Fatalf("expected remark-gfm hook preserved when DisableAll=true")
+	}
+}

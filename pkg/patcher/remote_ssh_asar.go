@@ -21,8 +21,13 @@ const remoteSSHPosixHook = `# ` + remoteSSHElf64Marker + `
 AGY_LOG="${TMPDIR:-/tmp}/agy-remote-unlock.log"
 (
   AGY_NODE="$(command -v node 2>/dev/null || true)"
-  if [ -z "$AGY_NODE" ] && [ -d "$HOME/.antigravity-server" ]; then
-    AGY_NODE="$(find "$HOME/.antigravity-server" -maxdepth 4 -name node -type f 2>/dev/null | head -n 1 || true)"
+  if [ -z "$AGY_NODE" ]; then
+    for _r in "$HOME/.antigravity-hub-server" "$HOME/.antigravity-server"; do
+      if [ -d "$_r" ]; then
+        AGY_NODE="$(find "$_r" -maxdepth 4 -name node -type f 2>/dev/null | head -n 1 || true)"
+        [ -n "$AGY_NODE" ] && break
+      fi
+    done
   fi
   if [ -n "$AGY_NODE" ] && [ -x "$AGY_NODE" ]; then
     "$AGY_NODE" -e '
@@ -31,6 +36,7 @@ const path = require("path");
 const os = require("os");
 const home = os.homedir();
 const roots = [
+  path.join(home, ".antigravity-hub-server"),
   path.join(home, ".antigravity-server"),
   path.join(home, ".vscode-server"),
   path.join(home, ".cursor-server"),
@@ -219,6 +225,10 @@ func PatchAsarRemoteSSH(asarPath string) (bool, error) {
 
 	if err := AtomicWrite(asarPath, rebuilt); err != nil {
 		return false, fmt.Errorf("failed to write patched %s: %w", filepath.Base(asarPath), err)
+	}
+
+	if err := SyncAsarIntegrity(asarPath); err != nil {
+		return false, fmt.Errorf("patched %s, but failed to sync ASAR integrity: %w", filepath.Base(asarPath), err)
 	}
 
 	return true, nil

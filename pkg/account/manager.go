@@ -515,6 +515,9 @@ func SwitchAccount(name string, dbPath string) error {
 			_ = os.RemoveAll(filepath.Join(hubDir, cacheDir))
 		}
 
+		// 4. Clean account-bound local residue (credential-user-scope, keyring-unavailable markers, *-unified fallbacks)
+		cleanupAccountLocalResidue(hubDir, account.Email)
+
 		return nil
 	}
 
@@ -672,7 +675,67 @@ func LogoutCurrentSession() error {
 		}
 	}
 
+	cleanupAccountLocalResidue(hubDir, "")
+
 	return nil
+}
+
+// cleanupAccountLocalResidue clears strictly account-bound local markers and fallback token files
+// (credential-user-scope, antigravity-keyring-unavailable, and *-unified fallback files)
+// while preserving installation_id and shared conversation history.
+func cleanupAccountLocalResidue(hubDir, targetEmail string) {
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		geminiRoot := filepath.Join(home, ".gemini")
+		for _, marker := range []string{
+			filepath.Join(geminiRoot, "cache", "antigravity-keyring-unavailable"),
+			filepath.Join(geminiRoot, "antigravity", "cache", "antigravity-keyring-unavailable"),
+			filepath.Join(geminiRoot, "antigravity-cli", "cache", "antigravity-keyring-unavailable"),
+			filepath.Join(geminiRoot, "jetski-standalone-oauth-token-unified"),
+			filepath.Join(geminiRoot, "antigravity", "antigravity-oauth-token-unified"),
+			filepath.Join(geminiRoot, "antigravity-cli", "antigravity-oauth-token-unified"),
+			filepath.Join(geminiRoot, "antigravity-cli", "jetski-standalone-oauth-token-unified"),
+		} {
+			_ = os.Remove(marker)
+		}
+		if targetEmail == "" {
+			for _, baseTok := range []string{
+				filepath.Join(geminiRoot, "antigravity", "antigravity-oauth-token"),
+				filepath.Join(geminiRoot, "antigravity-cli", "antigravity-oauth-token"),
+				filepath.Join(geminiRoot, "antigravity-cli", "jetski-standalone-oauth-token"),
+			} {
+				_ = os.Remove(baseTok)
+			}
+		}
+	}
+
+	if hubDir != "" {
+		_ = os.Remove(filepath.Join(hubDir, "credential-user-scope"))
+		if targetEmail != "" && !strings.HasPrefix(targetEmail, "Google User") {
+			appStoragePath := filepath.Join(hubDir, "app_storage.json")
+			if data, err := os.ReadFile(appStoragePath); err == nil {
+				var d map[string]interface{}
+				if err := json.Unmarshal(data, &d); err == nil && d != nil {
+					dirty := false
+					for _, key := range []string{"jetski.onboarding.lastLoginUsername", "jetski.onboarding.lastLoginIsGcpTos"} {
+						if _, ok := d[key]; ok {
+							delete(d, key)
+							dirty = true
+						}
+					}
+					if d["agy.onboarding.lastLoginUsername"] != targetEmail {
+						d["agy.onboarding.lastLoginUsername"] = targetEmail
+						dirty = true
+					}
+					if dirty {
+						if updated, err := json.MarshalIndent(d, "", "  "); err == nil {
+							_ = os.WriteFile(appStoragePath, updated, 0600)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // DeleteAccount removes a saved account profile

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 )
 
 var freeTieLiteral = []byte("free-tie")
@@ -466,7 +467,9 @@ type x64Candidate struct {
 func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) FreeTierAnalysis {
 	fnStart, fnEnd := fn.Start, fn.End
 	var candidates []x64Candidate
+	var forwardLoops []int
 	seenJOff := make(map[int]bool)
+	isCheckFn := strings.HasSuffix(fn.Name, ".checkFreeTierEligibility") || strings.HasSuffix(fn.Name, "/checkFreeTierEligibility")
 
 	for p := fnStart; p < fnEnd-24; p++ {
 		cmpLen := 0
@@ -498,6 +501,83 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 			continue
 		}
 		freeIdx := afterBr + relFree
+
+		recordForwardLoop := func() {
+			maxFwdTarget := p + 0x60
+			if fnEnd-2 < maxFwdTarget {
+				maxFwdTarget = fnEnd - 2
+			}
+			if !isCheckFn || br.state != "unpatched" || br.target <= afterBr || br.target > maxFwdTarget {
+				return
+			}
+			fwdTarget := br.target
+			loopBack := -1
+			loopAfter := -1
+			for q := freeIdx + 8; q < minInt(fnEnd-6, fwdTarget); q++ {
+				nextQ := -1
+				if buf[q] == 0x80 && (buf[q+1]&0xf8) == 0x78 && buf[q+2] == 0x08 && buf[q+3] == 0x72 {
+					nextQ = q + 4
+				} else if buf[q] == 0x80 && buf[q+1] == 0x7c && buf[q+3] == 0x08 && buf[q+4] == 0x72 {
+					nextQ = q + 5
+				}
+				if nextQ < 0 || nextQ+2 > fnEnd {
+					continue
+				}
+				nextQ = skipX64Nops(buf, nextQ, minInt(fnEnd, fwdTarget))
+				if nextQ+2 > fnEnd {
+					continue
+				}
+				jeT := -1
+				jneF := -1
+				if buf[nextQ] == 0x0f && buf[nextQ+1] == 0x84 && nextQ+6 <= fnEnd {
+					jeT = nextQ + 6 + int(int32(binary.LittleEndian.Uint32(buf[nextQ+2:nextQ+6])))
+				} else if buf[nextQ] == 0x74 {
+					jeT = nextQ + 2 + int(int8(buf[nextQ+1]))
+				} else if buf[nextQ] == 0x0f && buf[nextQ+1] == 0x85 && nextQ+6 <= fnEnd {
+					jneF = nextQ + 6 + int(int32(binary.LittleEndian.Uint32(buf[nextQ+2:nextQ+6])))
+				} else if buf[nextQ] == 0x75 {
+					jneF = nextQ + 2 + int(int8(buf[nextQ+1]))
+				}
+				for r := fwdTarget; r <= minInt(fnEnd-2, fwdTarget+0x18); r++ {
+					bt := -1
+					bend := -1
+					if buf[r] == 0xe9 && r+5 <= fnEnd {
+						bt = r + 5 + int(int32(binary.LittleEndian.Uint32(buf[r+1:r+5])))
+						bend = r + 5
+					} else if buf[r] == 0xeb && r+2 <= fnEnd {
+						bt = r + 2 + int(int8(buf[r+1]))
+						bend = r + 2
+					}
+					if bt >= 0 && ((jeT >= fnStart && jeT < p && bt == jeT) || (jneF == fwdTarget && bt >= fnStart && bt < p)) {
+						loopBack = bt
+						loopAfter = bend
+						break
+					}
+				}
+				if loopBack >= 0 {
+					break
+				}
+			}
+			if loopBack >= 0 {
+				loopScanEnd := minInt(p, loopBack+0x48)
+				minExit := -1
+				for r := loopBack; r < loopScanEnd-2; r++ {
+					dest := -1
+					if buf[r] == 0x0f && buf[r+1] >= 0x80 && buf[r+1] <= 0x8f && r+6 <= fnEnd {
+						dest = r + 6 + int(int32(binary.LittleEndian.Uint32(buf[r+2:r+6])))
+					} else if buf[r] >= 0x70 && buf[r] <= 0x7f {
+						dest = r + 2 + int(int8(buf[r+1]))
+					}
+					if dest >= loopAfter && dest < fnEnd && (minExit < 0 || dest < minExit) {
+						minExit = dest
+					}
+				}
+				if minExit >= 0 {
+					seenJOff[jOff] = true
+					forwardLoops = append(forwardLoops, minExit)
+				}
+			}
+		}
 
 		tailEnd := -1
 		loopTop := -1
@@ -552,6 +632,7 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 			}
 		}
 		if tailEnd < 0 || loopTop < 0 {
+			recordForwardLoop()
 			continue
 		}
 
@@ -564,6 +645,7 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 				trampLim = fnEnd
 			}
 			if br.target < tailEnd || br.target >= trampLim {
+				recordForwardLoop()
 				continue
 			}
 			hasInterJne := false
@@ -579,10 +661,12 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 				}
 			}
 			if !hasInterJne {
+				recordForwardLoop()
 				continue
 			}
 			trampolineEnd := findX64MismatchTrampolineEnd(buf, br.target, loopTop, fnEnd)
 			if trampolineEnd < 0 {
+				recordForwardLoop()
 				continue
 			}
 			loopScanEnd := loopTop + 0x48
@@ -603,6 +687,7 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 				}
 			}
 			if !hasExit || isX64EarlyReturnNil(buf, br.target, fnEnd) {
+				recordForwardLoop()
 				continue
 			}
 			hasMatchBody = true
@@ -668,7 +753,20 @@ func analyzeX64FreeTierInRange(buf []byte, format BinaryFormat, fn FuncRange) Fr
 		})
 	}
 
-	return finalizeFreeTierCandidates(buf, format, ArchAMD64, fn.Name, candidates)
+	res := finalizeFreeTierCandidates(buf, format, ArchAMD64, fn.Name, candidates)
+	if res.Status == "pattern_missing" && len(forwardLoops) > 0 && isCheckFn {
+		if len(forwardLoops) > 1 {
+			return FreeTierAnalysis{Format: format, Arch: ArchAMD64, Status: "ambiguous", FnName: fn.Name}
+		}
+		loopEnd := forwardLoops[0]
+		scopedEnd := minInt(fnEnd, loopEnd+0x120)
+		return analyzeX64SelectedTierGate(buf, format, FuncRange{
+			Name:  fn.Name,
+			Start: loopEnd,
+			End:   scopedEnd,
+		})
+	}
+	return res
 }
 
 func finalizeFreeTierCandidates(buf []byte, format BinaryFormat, arch BinaryArch, fnName string, candidates []x64Candidate) FreeTierAnalysis {

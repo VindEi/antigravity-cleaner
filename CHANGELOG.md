@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.8.0] - 2026-12-26
+
+### 🚀 Antigravity `v2.43.1` Compatibility, Binary SSD Mitigation & Community Fixes
+- **Antigravity `v2.43.1` Anti-Update Shield Fix (`pkg/patcher/asar.go`):** Generalized `asarUpdaterV239Target` so `dist/updater.js` is reliably neutralized (`initAutoUpdater -> return;`) even when header comments vary (such as Linux AppImage checks in `v2.43.1`), and ensured `PatchAsarZeroLog` still applies `initAutoUpdater` if Zero-Log was previously active.
+- **Binary SSD Write-Amplification Mitigation (`pkg/patcher/ssd_mitigation_binary.go`, `pkg/patcher/manager.go`, `pkg/patcher/cli.go`, `pkg/patcher/analyze.go`):** Added best-effort, self-retiring binary patching across `ELF64`, `PE32+`, and `Mach-O` (`amd64` & `arm64`) for:
+  1. `dbtrajectory.setPageSizeAndWAL`: `"PRAGMA page_size = 32768"` → `"PRAGMA page_size =  4096"`
+  2. `tools.(*RunCommandTool).Execute`: `commandOutputStreamer` interval `150ms` → `2s`
+  3. `tools.(*runningCommand).waitInBackground`: `time.NewTicker` `1s` → `4s` (`amd64`) / `~10s` (`arm64`)
+- **ELF64 PIE `.rela.dyn` `.gopclntab` Support & Scoped `free-tier` (`pkg/patcher/gopclntab.go`, `pkg/patcher/freetier.go`, `pkg/patcher/cli.go`):** Added `resolvePieRelaDynTextStart` for PIE Linux Go binaries (`pcHeader.textStart == 0`), added forward-skip loop scoping for `selected-tier` convergence checks (`#76`), applied `PatchSafeDialLoopbackInBytes` to `agy` CLI as well, and surfaced real `.gopclntab` errors in `PatchSingleAgy`.
+- **Homebrew `agy`, VS Code Backend & Linux Snap Paths (`pkg/patcher/cli.go`, `pkg/patcher/vscode.go`, `pkg/patcher/asar.go`, `pkg/patcher/ide.go`, `pkg/patcher/discovery.go`):** Added static Homebrew Caskroom wrapper resolution (`resolveHomebrewAgyWrapper`, Fixes `#60`), ensured `~/.gemini/bin/agy(.exe)` is always unlocked during VS Code extension patching, and added `/snap/antigravity/current` & `/snap/bin/agy` Linux Snap discovery (`Discussion #59`).
+- **Remote SSH `~/.antigravity-hub-server` & Bootstrap Integration (`pkg/patcher/remote_ssh.go`, `pkg/patcher/remote_ssh_asar.go`, `pkg/patcher/discovery.go`, `cmd/antigravity/main.go`):** Added `~/.antigravity-hub-server` discovery and wired `PatchAsarRemoteSSH` into `Auto-Fix`, `Patch IDE`, and `patch safe` (`Discussion #65`).
+- **Prevent Waking Stopped WSL Distros on Windows (`pkg/patcher/wsl.go` — Fixes `#73`):** Queries `wsl.exe --list --running --quiet` (with UTF-16LE/UTF-8 parsing) and skips UNC/config access when no WSL distro is running unless opted in via `--wsl` or `AGC_INCLUDE_STOPPED_WSL=1`.
+- **Opt-Out Flags for In-App UI & `remark-gfm` Single-Tilde Fix (`pkg/patcher/asar_multi_account.go`, `cmd/antigravity/main.go` — Fixes `#75`):** Added `--no-ui` (`AG_CLEANER_NO_UI=1`), `--no-panel` (`AG_CLEANER_NO_PANEL=1`), and `--no-account-popover` (`AG_CLEANER_NO_ACCOUNT_POPOVER=1`), extracted the `remark-gfm` (`singleTilde: false`) preload hook into an independent marker so it stays active even when UI is opted out, and cleaned `SingletonLock`/`SingletonSocket`/`SingletonCookie` + account-bound residue (`pkg/account/manager.go`) on cold account switches.
+
 ## [5.7.1] - 2026-12-22
 
 ### 🚀 Antigravity `v2.42.0+` Full Compatibility (`PR #70`, `PR #71`, `PR #72`)

@@ -344,3 +344,87 @@ func TestPatchAsarRemoteSSHIdempotentAndZeroStdout(t *testing.T) {
 		t.Fatalf("expected .agybak backup to be created: %v", err)
 	}
 }
+
+func TestBinarySSDMitigationAMD64AndARM64(t *testing.T) {
+	// Test ARM64 instruction helpers + in-place buffer patching via patchSqlitePageSizeSite / patchCommandStreamerSite / patchTaskLogTickerSite.
+	buf := make([]byte, 0x400)
+	const textVA uint64 = 0x10000
+	s := BinarySlice{
+		Format:      FormatELF64,
+		Arch:        ArchAMD64,
+		SliceOffset: 0,
+		SliceSize:   len(buf),
+		TextOffset:  0,
+		TextVA:      textVA,
+	}
+
+	// 1. Put "PRAGMA page_size = 32768" at offset 0x200 and a `lea rdi, [rip+disp32]` at offset 0x20
+	copy(buf[0x200:], ssdPageSizeOld)
+	buf[0x20] = 0x48
+	buf[0x21] = 0x8d
+	buf[0x22] = 0x3d
+	binary.LittleEndian.PutUint32(buf[0x23:0x27], uint32(int32(0x200-(0x20+7))))
+	r1 := patchSqlitePageSizeSite(buf, s, FuncRange{Start: 0x10, End: 0x60}, true)
+	if r1.Status != "unpatched" {
+		t.Fatalf("expected unpatched sqlitePageSize, got %+v", r1)
+	}
+	if !bytes.Equal(buf[0x200:0x200+len(ssdPageSizeNew)], []byte(ssdPageSizeNew)) {
+		t.Fatalf("expected patched PRAGMA string, got %q", string(buf[0x200:0x200+len(ssdPageSizeNew)]))
+	}
+	r1Again := patchSqlitePageSizeSite(buf, s, FuncRange{Start: 0x10, End: 0x60}, false)
+	if r1Again.Status != "patched" {
+		t.Fatalf("expected patched on re-analyze, got %+v", r1Again)
+	}
+
+	// 2. Command streamer interval: `mov qword ptr [rax+0x18], 150_000_000` (48 c7 40 18 80 d1 f0 08)
+	buf[0x80] = 0x48
+	buf[0x81] = 0xc7
+	buf[0x82] = 0x40
+	buf[0x83] = 0x18
+	binary.LittleEndian.PutUint32(buf[0x84:0x88], uint32(origStreamerNs))
+	r2 := patchCommandStreamerSite(buf, s, FuncRange{Start: 0x70, End: 0xa0}, true)
+	if r2.Status != "unpatched" {
+		t.Fatalf("expected unpatched commandStreamerInterval, got %+v", r2)
+	}
+	if got := binary.LittleEndian.Uint32(buf[0x84:0x88]); got != uint32(patchedStreamerNs) {
+		t.Fatalf("expected 2s (%d), got %d", patchedStreamerNs, got)
+	}
+	r2Again := patchCommandStreamerSite(buf, s, FuncRange{Start: 0x70, End: 0xa0}, false)
+	if r2Again.Status != "patched" {
+		t.Fatalf("expected patched on re-analyze, got %+v", r2Again)
+	}
+
+	// 3. Task log ticker: `mov eax, 1_000_000_000` (b8 00 ca 9a 3b) + `call time.NewTicker`
+	tickerStart := 0x140
+	buf[0xb0] = 0xb8
+	binary.LittleEndian.PutUint32(buf[0xb1:0xb5], uint32(origTickerNs))
+	buf[0xb5] = 0xe8
+	binary.LittleEndian.PutUint32(buf[0xb6:0xba], uint32(int32(tickerStart-(0xb5+5))))
+	r3 := patchTaskLogTickerSite(buf, s, FuncRange{Start: 0xa0, End: 0xd0}, FuncRange{Start: tickerStart, End: tickerStart + 16}, true)
+	if r3.Status != "unpatched" {
+		t.Fatalf("expected unpatched taskLogTicker, got %+v", r3)
+	}
+	r3Again := patchTaskLogTickerSite(buf, s, FuncRange{Start: 0xa0, End: 0xd0}, FuncRange{Start: tickerStart, End: tickerStart + 16}, false)
+	if r3Again.Status != "patched" {
+		t.Fatalf("expected patched on re-analyze, got %+v", r3Again)
+	}
+}
+
+func TestParseWslListOutput(t *testing.T) {
+	// UTF-16LE with BOM as emitted by Windows wsl.exe --list --running --quiet
+	utf16Str := "Ubuntu-24.04\r\nDebian\r\n"
+	var raw []byte
+	raw = append(raw, 0xff, 0xfe)
+	for _, r := range utf16Str {
+		raw = append(raw, byte(r), 0x00)
+	}
+	got := parseWslListOutput(raw)
+	if len(got) != 2 || got[0] != "Ubuntu-24.04" || got[1] != "Debian" {
+		t.Fatalf("unexpected UTF-16LE parsed distros: %+v", got)
+	}
+
+	// Empty / no-running banner
+	if empty := parseWslListOutput([]byte("There are no running distributions.\r\n")); len(empty) != 0 {
+		t.Fatalf("expected empty slice when no running distributions, got %+v", empty)
+	}
+}

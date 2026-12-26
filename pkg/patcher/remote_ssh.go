@@ -16,6 +16,7 @@ func FindRemoteServerLanguageServers() []string {
 	}
 
 	roots := []string{
+		filepath.Join(home, ".antigravity-hub-server"),
 		filepath.Join(home, ".antigravity-server"),
 		filepath.Join(home, ".vscode-server"),
 		filepath.Join(home, ".cursor-server"),

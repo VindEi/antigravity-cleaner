@@ -480,5 +480,85 @@ func resolveFirstModuledataTextStart(buf []byte, sections []sectionMapping, pcHe
 			}
 		}
 	}
+
+	// Fallback for PIE ELF64 binaries: .data entries are zero before dynamic relocation,
+	// and runtime.firstmoduledata pointers live as Elf64_Rela (24-byte) records in .rela.dyn.
+	return resolvePieRelaDynTextStart(buf, sections, pcHeaderVA)
+}
+
+func resolvePieRelaDynTextStart(buf []byte, sections []sectionMapping, pcHeaderVA uint64) uint64 {
+	var relaSec, textSec *sectionMapping
+	for i := range sections {
+		switch sections[i].name {
+		case ".rela.dyn":
+			relaSec = &sections[i]
+		case ".text":
+			textSec = &sections[i]
+		}
+	}
+	if relaSec == nil || textSec == nil || relaSec.off < 0 || relaSec.size < 24 {
+		return 0
+	}
+	rOff := relaSec.off
+	rEnd := rOff + relaSec.size
+	if rEnd > len(buf) {
+		rEnd = len(buf)
+	}
+
+	var needle [8]byte
+	binary.LittleEndian.PutUint64(needle[:], pcHeaderVA)
+
+	for pos := rOff; pos < rEnd; {
+		hitRel := bytes.Index(buf[pos:rEnd], needle[:])
+		if hitRel < 0 {
+			break
+		}
+		hit := pos + hitRel
+		pos = hit + 8
+		// r_addend sits at offset +16 inside a 24-byte Elf64_Rela entry.
+		if (hit-rOff)%24 != 16 {
+			continue
+		}
+		entryOff := hit - 16
+		moddataVA := binary.LittleEndian.Uint64(buf[entryOff : entryOff+8])
+		if moddataVA == 0 {
+			continue
+		}
+
+		counts := make(map[uint64]int)
+		scanRange := func(start, end int) {
+			if start < rOff {
+				start = rOff
+			}
+			if end > rEnd {
+				end = rEnd
+			}
+			for p := start; p+24 <= end; p += 24 {
+				ro := binary.LittleEndian.Uint64(buf[p : p+8])
+				if ro >= moddataVA && ro < moddataVA+0x160 {
+					ra := binary.LittleEndian.Uint64(buf[p+16 : p+24])
+					if ra >= textSec.va && ra < textSec.va+uint64(textSec.size) {
+						counts[ra]++
+					}
+				}
+			}
+		}
+
+		scanRange(entryOff-24*64, entryOff+24*128)
+		if len(counts) == 0 {
+			scanRange(rOff, rEnd)
+		}
+		if len(counts) > 0 {
+			var bestVA uint64
+			bestCount := -1
+			for va, cnt := range counts {
+				if cnt > bestCount || (cnt == bestCount && (bestVA == 0 || va < bestVA)) {
+					bestVA = va
+					bestCount = cnt
+				}
+			}
+			return bestVA
+		}
+	}
 	return 0
 }

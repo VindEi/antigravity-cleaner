@@ -520,6 +520,10 @@ func GetStandardLanguageServerCandidates() []string {
 		"/opt/Antigravity",
 		"/opt/antigravity-ide",
 		"/opt/Antigravity IDE",
+		"/snap/antigravity/current",
+		"/snap/antigravity/current/usr/share/antigravity",
+		"/var/lib/snapd/snap/antigravity/current",
+		"/var/lib/snapd/snap/antigravity/current/usr/share/antigravity",
 		filepath.Join(home, ".local", "share", "antigravity"),
 		filepath.Join(home, ".local", "share", "Antigravity"),
 		filepath.Join(home, "antigravity"),
@@ -711,6 +715,11 @@ func FindAllLanguageServers(logger LogFunc) []string {
 	// 6. Scan all standard candidate paths
 	for _, c := range GetStandardLanguageServerCandidates() {
 		add(c)
+	}
+
+	// 6.5. Scan Remote SSH / Hub server language_server binaries (e.g. ~/.antigravity-hub-server/bin/*)
+	for _, remoteSrv := range FindRemoteServerLanguageServers() {
+		add(remoteSrv)
 	}
 
 	// 7. Dynamic scan of candidate roots for any unlisted versions

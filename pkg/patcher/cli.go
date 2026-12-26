@@ -1,14 +1,18 @@
 package patcher
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 )
+
+var homebrewAgyWrapperRe = regexp.MustCompile(`^#!/bin/(?:bash|sh)\n(?:AGY_CLI_DISABLE_AUTO_UPDATE=(?:"true"|'true'|true)[ \t]+)?exec[ \t]+(?:"([^"$\\\r\n]+)"|'([^'\r\n]+)')[ \t]+"\$@"[ \t]*$`)
 
 var (
 	cliGateX64 = func() BinaryGate {
@@ -103,6 +107,90 @@ var (
 	}()
 )
 
+// resolveHomebrewAgyWrapper statically parses Homebrew Caskroom wrapper scripts for antigravity-cli
+// (without executing any shell code) and returns the underlying binary path if matched.
+func resolveHomebrewAgyWrapper(wrapperPath string) string {
+	wrapperDir := filepath.Dir(wrapperPath)
+	versionDir := filepath.Dir(wrapperDir)
+	caskDir := filepath.Dir(versionDir)
+	if filepath.Base(wrapperPath) != "agy" ||
+		filepath.Base(wrapperDir) != ".homebrew-command-wrappers" ||
+		filepath.Base(caskDir) != "antigravity-cli" ||
+		filepath.Base(filepath.Dir(caskDir)) != "Caskroom" {
+		return ""
+	}
+	fi, err := os.Stat(wrapperPath)
+	if err != nil || fi.IsDir() || fi.Size() > 4096 {
+		return ""
+	}
+	raw, err := os.ReadFile(wrapperPath)
+	if err != nil {
+		return ""
+	}
+	source := strings.TrimSpace(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+	m := homebrewAgyWrapperRe.FindStringSubmatch(source)
+	if m == nil {
+		return ""
+	}
+	target := m[1]
+	if target == "" {
+		target = m[2]
+	}
+	if !filepath.IsAbs(target) || filepath.Base(target) != "antigravity" {
+		return ""
+	}
+	realTargetDir, err1 := filepath.EvalSymlinks(filepath.Dir(target))
+	realVersionDir, err2 := filepath.EvalSymlinks(versionDir)
+	if err1 != nil || err2 != nil || filepath.Clean(realTargetDir) != filepath.Clean(realVersionDir) {
+		return ""
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return target
+	}
+	return realTarget
+}
+
+func isNativeBinaryFile(p string) bool {
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [8]byte
+	n, err := f.Read(hdr[:])
+	if err != nil || n < 4 {
+		return false
+	}
+	// ELF, PE (MZ), or Mach-O (thin LE/BE or fat)
+	if bytes.HasPrefix(hdr[:n], []byte{0x7f, 'E', 'L', 'F'}) ||
+		(hdr[0] == 'M' && hdr[1] == 'Z') ||
+		bytes.Equal(hdr[:4], []byte{0xcf, 0xfa, 0xed, 0xfe}) ||
+		bytes.Equal(hdr[:4], []byte{0xfe, 0xed, 0xfa, 0xcf}) ||
+		bytes.Equal(hdr[:4], []byte{0xca, 0xfe, 0xba, 0xbe}) ||
+		bytes.Equal(hdr[:4], []byte{0xbe, 0xba, 0xfe, 0xca}) {
+		return true
+	}
+	return false
+}
+
+// resolveAgyTargetPath resolves symlinks and Homebrew command wrappers to the real native binary.
+func resolveAgyTargetPath(p string) string {
+	resolved := filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(resolved); err == nil && real != "" {
+		resolved = real
+	}
+	if hb := resolveHomebrewAgyWrapper(resolved); hb != "" {
+		return hb
+	}
+	if !isNativeBinaryFile(resolved) {
+		if realSib := resolved + ".real"; isNativeBinaryFile(realSib) {
+			return realSib
+		}
+	}
+	return resolved
+}
+
 // FindAllAgyBinaries dynamically searches for all agy binaries in PATH, user environments, and dynamic runtime locations
 func FindAllAgyBinaries() []string {
 	home, _ := os.UserHomeDir()
@@ -113,13 +201,25 @@ func FindAllAgyBinaries() []string {
 		if p == "" {
 			return
 		}
-		clean := filepath.Clean(p)
+		if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+			return
+		}
+		resolved := resolveAgyTargetPath(p)
+		if fi, err := os.Stat(resolved); err != nil || fi.IsDir() {
+			return
+		}
+		if !isNativeBinaryFile(resolved) {
+			return
+		}
+		clean := filepath.Clean(resolved)
 		if !seen[clean] {
 			seen[clean] = true
-			if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
-				candidates = append(candidates, clean)
-			}
+			candidates = append(candidates, clean)
 		}
+	}
+
+	if envBin := os.Getenv("AGY_CLI_BIN"); envBin != "" {
+		add(envBin)
 	}
 
 	names := []string{"agy", "agy.exe"}
@@ -141,16 +241,28 @@ func FindAllAgyBinaries() []string {
 		for _, sub := range []string{
 			filepath.Join(".local", "bin"),
 			filepath.Join(".gemini", "bin"),
-			filepath.Join("bin"),
+			filepath.Join(".antigravity", "antigravity", "bin"),
 			filepath.Join(".antigravity", "bin"),
+			filepath.Join("bin"),
 		} {
-			for _, name := range []string{"agy", "agy.exe"} {
+			for _, name := range []string{"agy", "agy.exe", "agy.real"} {
 				add(filepath.Join(home, sub, name))
 			}
 		}
 	}
 
-	// 3. Windows environment locations
+	// 3. System-wide Unix locations (including Homebrew and Snap)
+	if runtime.GOOS != "windows" {
+		if runtime.GOOS == "darwin" {
+			add("/opt/homebrew/bin/agy")
+		} else if runtime.GOOS == "linux" {
+			add("/snap/bin/agy")
+		}
+		add("/usr/local/bin/agy")
+		add("/usr/bin/agy")
+	}
+
+	// 4. Windows environment locations
 	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 		add(filepath.Join(localAppData, "agy", "bin", "agy.exe"))
 		add(filepath.Join(localAppData, "Programs", "agy", "agy.exe"))
@@ -176,6 +288,7 @@ func FindAgy() string {
 
 // PatchSingleAgy patches a specific agy binary to bypass the Eligibility Check screen
 func PatchSingleAgy(binPath string) (string, error) {
+	binPath = resolveAgyTargetPath(binPath)
 	data, err := os.ReadFile(binPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to read %s: %w", binPath, err)
@@ -223,6 +336,7 @@ func PatchSingleAgy(binPath string) (string, error) {
 	}
 
 	// Also apply adaptive Go .gopclntab free-tier region-check bypass.
+	var ftPatchErr error
 	if ftData, ftAnalyses, ftChanged, ftErr := PatchFreeTierBytes(patchedData); ftErr == nil {
 		if ftChanged {
 			patchedData = ftData
@@ -239,11 +353,39 @@ func PatchSingleAgy(binPath string) (string, error) {
 				}
 			}
 		}
+	} else {
+		ftPatchErr = ftErr
+	}
+
+	// Also apply additive plugin-proxy loopback allowance if sandbox/proxy.safeDialControl is present.
+	if ppPatched, ppAlready, ppOff, ppErr := PatchSafeDialLoopbackInBytes(patchedData); ppErr == nil {
+		if ppPatched {
+			totalPatches++
+			appliedNames = append(appliedNames, fmt.Sprintf("plugin-proxy-loopback @ 0x%x", ppOff))
+		} else if ppAlready {
+			alreadyPatched = append(alreadyPatched, "plugin-proxy-loopback")
+		}
+	}
+
+	// Best-effort & self-retiring SSD write-amplification mitigation.
+	if ssdData, ssdResults, ssdChanged, ssdErr := PatchBinarySSDMitigationInBytes(patchedData); ssdErr == nil {
+		if ssdChanged {
+			patchedData = ssdData
+			totalPatches++
+			if summary := SummarizeSSDBinaryResults(ssdResults, "unpatched"); summary != "" {
+				appliedNames = append(appliedNames, fmt.Sprintf("ssd-mitigation (%s)", summary))
+			}
+		} else if summary := SummarizeSSDBinaryResults(ssdResults, "patched"); summary != "" {
+			alreadyPatched = append(alreadyPatched, fmt.Sprintf("ssd-mitigation (%s)", summary))
+		}
 	}
 
 	if totalPatches == 0 {
 		if len(alreadyPatched) > 0 {
 			return fmt.Sprintf("Already patched: %s (%s)", filepath.Base(binPath), strings.Join(alreadyPatched, ", ")), nil
+		}
+		if ftPatchErr != nil {
+			return "", fmt.Errorf("eligibility signature not found in %s (%v)", filepath.Base(binPath), ftPatchErr)
 		}
 		return "", fmt.Errorf("eligibility signature not found in %s", filepath.Base(binPath))
 	}

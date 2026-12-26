@@ -3,6 +3,7 @@ package patcher
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // WslDistroInfo holds discovered metadata about a WSL distribution
@@ -27,14 +29,85 @@ type WslReport struct {
 	ShellRcsUpdated []string
 }
 
-// FindWslDistroRoots dynamically discovers all installed WSL distribution roots
-// without relying on hardcoded distribution names like "Ubuntu".
+// parseWslListOutput decodes UTF-16LE (default wsl.exe output on Windows) or UTF-8
+// distro lists into clean non-empty distribution names.
+func parseWslListOutput(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var text string
+	// Detect UTF-16LE BOM or interspersed NUL bytes produced by wsl.exe.
+	if (len(raw) >= 2 && raw[0] == 0xff && raw[1] == 0xfe) || bytes.IndexByte(raw, 0) != -1 {
+		b := raw
+		if len(b) >= 2 && b[0] == 0xff && b[1] == 0xfe {
+			b = b[2:]
+		}
+		if len(b)%2 == 1 {
+			b = b[:len(b)-1]
+		}
+		u16 := make([]uint16, len(b)/2)
+		for i := range u16 {
+			u16[i] = uint16(b[2*i]) | (uint16(b[2*i+1]) << 8)
+		}
+		text = string(utf16.Decode(u16))
+	} else {
+		text = string(raw)
+	}
+
+	var distros []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(text, "\n") {
+		name := strings.TrimSpace(strings.Trim(line, "\r\x00"))
+		if name == "" {
+			continue
+		}
+		low := strings.ToLower(name)
+		if strings.HasPrefix(low, "windows subsystem for linux") || strings.Contains(low, "no running distributions") {
+			continue
+		}
+		if !seen[low] {
+			seen[low] = true
+			distros = append(distros, name)
+		}
+	}
+	return distros
+}
+
+// getRunningWslDistros queries `wsl.exe --list --running --quiet` without starting
+// stopped WSL distributions. Returns nil if wsl.exe is unavailable or none are running.
+func getRunningWslDistros() []string {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	wslExe, err := exec.LookPath("wsl.exe")
+	if err != nil || wslExe == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, wslExe, "--list", "--running", "--quiet").Output()
+	if err != nil {
+		return nil
+	}
+	return parseWslListOutput(out)
+}
+
+// FindWslDistroRoots dynamically discovers active WSL distribution roots without waking
+// stopped WSL distributions (set AGC_INCLUDE_STOPPED_WSL=1 to also include stopped distros).
 func FindWslDistroRoots(logger LogFunc) []WslDistroInfo {
 	if runtime.GOOS != "windows" {
 		return nil
 	}
 	if logger == nil {
 		logger = defaultLogger
+	}
+
+	includeStopped := os.Getenv("AGC_INCLUDE_STOPPED_WSL") == "1"
+	running := getRunningWslDistros()
+	if !includeStopped && len(running) == 0 {
+		// Never probe \\wsl.localhost or \\wsl$ when no WSL distros are running,
+		// as accessing UNC paths automatically boots dormant WSL distributions.
+		return nil
 	}
 
 	var distros []WslDistroInfo
@@ -59,7 +132,15 @@ func FindWslDistroRoots(logger LogFunc) []WslDistroInfo {
 		}
 	}
 
-	// 1. Enumerate \\wsl.localhost\ (Modern Windows 10/11)
+	if !includeStopped {
+		for _, name := range running {
+			addDistro(name, filepath.Join(`\\wsl.localhost`, name))
+			addDistro(name, filepath.Join(`\\wsl$`, name))
+		}
+		return distros
+	}
+
+	// Explicit opt-in (AGC_INCLUDE_STOPPED_WSL=1): enumerate all installed distros.
 	if entries, err := os.ReadDir(`\\wsl.localhost`); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
@@ -67,8 +148,6 @@ func FindWslDistroRoots(logger LogFunc) []WslDistroInfo {
 			}
 		}
 	}
-
-	// 2. Fallback to legacy \\wsl$\ (Windows 10 1903+)
 	if entries, err := os.ReadDir(`\\wsl$`); err == nil {
 		for _, e := range entries {
 			if e.IsDir() {
@@ -77,14 +156,11 @@ func FindWslDistroRoots(logger LogFunc) []WslDistroInfo {
 		}
 	}
 
-	// 3. Fallback: Query registry via reg.exe for registered distributions
-	// HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss
+	// Fallback: Query registry via reg.exe for registered distributions
 	cmd := exec.Command("reg", "query", `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss`, "/s")
 	if out, err := cmd.Output(); err == nil {
 		scanner := bufio.NewScanner(bytes.NewReader(out))
 		var currentDistroName string
-		var currentBasePath string
-
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if strings.HasPrefix(line, "HKEY_CURRENT_USER") {
@@ -93,17 +169,10 @@ func FindWslDistroRoots(logger LogFunc) []WslDistroInfo {
 					addDistro(currentDistroName, filepath.Join(`\\wsl$`, currentDistroName))
 				}
 				currentDistroName = ""
-				currentBasePath = ""
 			} else if strings.HasPrefix(line, "DistributionName") {
 				fields := strings.Fields(line)
 				if len(fields) >= 3 {
 					currentDistroName = fields[len(fields)-1]
-				}
-			} else if strings.HasPrefix(line, "BasePath") {
-				fields := strings.Fields(line)
-				if len(fields) >= 3 {
-					currentBasePath = fields[len(fields)-1]
-					_ = currentBasePath
 				}
 			}
 		}
@@ -452,6 +521,9 @@ func PatchAllWsl(logger LogFunc) (WslReport, error) {
 	}
 
 	distros := FindWslDistroRoots(logger)
+	if len(distros) == 0 {
+		return report, nil
+	}
 	for _, d := range distros {
 		report.DistrosFound = append(report.DistrosFound, fmt.Sprintf("%s (%s)", d.Name, d.RootPath))
 	}

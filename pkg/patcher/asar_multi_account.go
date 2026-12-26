@@ -12,7 +12,48 @@ const (
 	multiAccountMainEnd      = "/* __END_ANTIGRAVITY_CLEANER_MULTI_ACCOUNT_MAIN__ */"
 	multiAccountPreloadStart = "/* __ANTIGRAVITY_CLEANER_MULTI_ACCOUNT_PRELOAD_V1__ */"
 	multiAccountPreloadEnd   = "/* __END_ANTIGRAVITY_CLEANER_MULTI_ACCOUNT_PRELOAD__ */"
+	remarkGfmPreloadStart    = "/* __ANTIGRAVITY_CLEANER_REMARK_GFM_V1__ */"
+	remarkGfmPreloadEnd      = "/* __END_ANTIGRAVITY_CLEANER_REMARK_GFM__ */"
 )
+
+// MultiAccountUIOptions controls optional in-app UI components injected into app.asar.
+type MultiAccountUIOptions struct {
+	DisableAll            bool // AG_CLEANER_NO_UI=1
+	DisablePanel          bool // AG_CLEANER_NO_PANEL=1
+	DisableAccountPopover bool // AG_CLEANER_NO_ACCOUNT_POPOVER=1
+}
+
+func envBoolTrue(name string) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// MultiAccountUIOptionsFromEnv reads UI opt-out flags from environment variables.
+func MultiAccountUIOptionsFromEnv() MultiAccountUIOptions {
+	return MultiAccountUIOptions{
+		DisableAll:            envBoolTrue("AG_CLEANER_NO_UI"),
+		DisablePanel:          envBoolTrue("AG_CLEANER_NO_PANEL"),
+		DisableAccountPopover: envBoolTrue("AG_CLEANER_NO_ACCOUNT_POPOVER"),
+	}
+}
+
+func buildRemarkGfmPreloadScript() string {
+	return "\n;\n" + remarkGfmPreloadStart + "\n" + `(function () {
+  try {
+    const { webFrame } = require('electron');
+    if (webFrame && typeof webFrame.executeJavaScript === 'function') {
+      const g = typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : null);
+      const h = g && g.location && g.location.hostname;
+      const okHost = !g || !g.location || (/^https?:$/.test(g.location.protocol || '') && (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h === '::1'));
+      if (okHost && !(g && g.top && g.self && g.top !== g.self)) {
+        const remarkHook = "(function(){try{var g=typeof globalThis!=='undefined'?globalThis:(typeof window!=='undefined'?window:null);if(!g||g.__AGY_REMARK_GFM_NO_SINGLE_TILDE__)return;g.__AGY_REMARK_GFM_NO_SINGLE_TILDE__=true;function wrap(m){if(!m||(typeof m!=='object'&&typeof m!=='function'))return m;var orig=m.default;if(typeof orig!=='function'||orig.__agyNoSingleTilde)return m;var fn=function(opts){var merged=opts&&typeof opts==='object'?Object.assign({},opts,{singleTilde:opts.singleTilde===true}):{singleTilde:false};return orig.call(this,merged);};fn.__agyNoSingleTilde=true;var out={};var keys=Object.getOwnPropertyNames(m);for(var i=0;i<keys.length;i++){if(keys[i]==='default')continue;var d=Object.getOwnPropertyDescriptor(m,keys[i]);if(d)Object.defineProperty(out,keys[i],d);}Object.defineProperty(out,'default',{value:fn,enumerable:true,configurable:true,writable:true});return out;}var cur=g['remark-gfm'];var wrapped=cur!==undefined?wrap(cur):undefined;Object.defineProperty(g,'remark-gfm',{configurable:true,enumerable:true,get:function(){return wrapped;},set:function(v){wrapped=wrap(v);}});}catch(e){}})();";
+        void Promise.resolve(webFrame.executeJavaScript(remarkHook)).catch(function () {});
+      }
+    }
+  } catch (_) {}
+})();
+` + "\n" + remarkGfmPreloadEnd + "\n"
+}
 
 func buildMultiAccountMainScript(cleanerExecPath string) string {
 	escapedCleaner := strings.ReplaceAll(cleanerExecPath, `\`, `\\`)
@@ -224,7 +265,17 @@ func buildMultiAccountMainScript(cleanerExecPath string) string {
         "      } catch (err) {",
         "        log(logLabel + ' err: ' + (err && (err.stderr || err.message || err)));",
         "      }",
-        "      const env = Object.assign({}, process.env);",
+        "      try {",
+        "        const lockDir = process.platform === 'win32'",
+        "          ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Antigravity')",
+        "          : (process.platform === 'darwin'",
+        "            ? path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity')",
+        "            : path.join(os.homedir(), '.config', 'Antigravity'));",
+        "        for (const lf of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {",
+        "          try { fs.unlinkSync(path.join(lockDir, lf)); } catch (_) {}",
+        "        }",
+        "      } catch (_) {}",
+        "      const env = Object.assign({}, process.env);",,
         "      delete env.ELECTRON_RUN_AS_NODE;",
         "      try {",
         "        const child = spawn(execPath, relaunchArgs, { detached: true, stdio: 'ignore', env });",
@@ -570,11 +621,22 @@ func buildMultiAccountMainScript(cleanerExecPath string) string {
 ` + "\n" + multiAccountMainEnd + "\n"
 }
 
-func buildMultiAccountPreloadScript() string {
+func buildMultiAccountPreloadScript(opts MultiAccountUIOptions) string {
+	enablePanel := "true"
+	if opts.DisableAll || opts.DisablePanel {
+		enablePanel = "false"
+	}
+	enablePopover := "true"
+	if opts.DisableAll || opts.DisableAccountPopover {
+		enablePopover = "false"
+	}
 	return "\n;\n" + multiAccountPreloadStart + "\n" + `(function () {
   try {
     const { ipcRenderer } = require('electron');
     if (!ipcRenderer || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const ENABLE_PANEL = ` + enablePanel + `;
+    const ENABLE_ACC_POPOVER = ` + enablePopover + `;
+    if (!ENABLE_PANEL && !ENABLE_ACC_POPOVER) return;
 
     const EMAIL_RE = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
     const MASKED_EMAIL_RE = /[a-zA-Z0-9._%+*-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
@@ -992,9 +1054,11 @@ func buildMultiAccountPreloadScript() string {
       }
     }
 
-    if (document.body) ensureCleanerPill();
-    else window.addEventListener('DOMContentLoaded', ensureCleanerPill);
-    setInterval(ensureCleanerPill, 2500);
+    if (ENABLE_PANEL) {
+      if (document.body) ensureCleanerPill();
+      else window.addEventListener('DOMContentLoaded', ensureCleanerPill);
+      setInterval(ensureCleanerPill, 2500);
+    }
 
     async function renderPopover(anchorRect) {
       ensureStyles();
@@ -1248,6 +1312,7 @@ func buildMultiAccountPreloadScript() string {
         closePopover();
         return;
       }
+      if (!ENABLE_ACC_POPOVER) return;
       const card = matchesProfileCard(e.target);
       if (card) {
         e.preventDefault();
@@ -1293,8 +1358,15 @@ func stripInjectedBlock(src []byte, startMarker, endMarker string) []byte {
 	return []byte(s)
 }
 
-// PatchAsarMultiAccount injects the in-app multi-account switcher UI & IPC into app.asar.
+// PatchAsarMultiAccount injects the in-app multi-account switcher UI & IPC into app.asar,
+// honoring AG_CLEANER_NO_UI, AG_CLEANER_NO_PANEL, and AG_CLEANER_NO_ACCOUNT_POPOVER.
 func PatchAsarMultiAccount(asarPath string) (string, error) {
+	return PatchAsarMultiAccountWithOptions(asarPath, MultiAccountUIOptionsFromEnv())
+}
+
+// PatchAsarMultiAccountWithOptions injects (or strips, when opted out) the in-app
+// Cleaner panel and Switch Account popover in app.asar while keeping the remark-gfm fix active.
+func PatchAsarMultiAccountWithOptions(asarPath string, opts MultiAccountUIOptions) (string, error) {
 	if asarPath == "" {
 		asarPath = FindAntigravityAsar()
 		if asarPath == "" {
@@ -1328,9 +1400,16 @@ func PatchAsarMultiAccount(asarPath string) (string, error) {
 	cleanerExec, _ := os.Executable()
 	cleanMain := stripInjectedBlock(mainJS, multiAccountMainStart, multiAccountMainEnd)
 	cleanPreload := stripInjectedBlock(preloadJS, multiAccountPreloadStart, multiAccountPreloadEnd)
+	cleanPreload = stripInjectedBlock(cleanPreload, remarkGfmPreloadStart, remarkGfmPreloadEnd)
 
-	newMain := append(cleanMain, []byte(buildMultiAccountMainScript(cleanerExec))...)
-	newPreload := append(cleanPreload, []byte(buildMultiAccountPreloadScript())...)
+	disableAll := opts.DisableAll || (opts.DisablePanel && opts.DisableAccountPopover)
+
+	newMain := cleanMain
+	newPreload := append(cleanPreload, []byte(buildRemarkGfmPreloadScript())...)
+	if !disableAll {
+		newMain = append(cleanMain, []byte(buildMultiAccountMainScript(cleanerExec))...)
+		newPreload = append(newPreload, []byte(buildMultiAccountPreloadScript(opts))...)
+	}
 
 	if err := archive.WriteFile("dist/main.js", newMain); err != nil {
 		return "", fmt.Errorf("failed to update dist/main.js: %w", err)
@@ -1352,5 +1431,18 @@ func PatchAsarMultiAccount(asarPath string) (string, error) {
 		return "", fmt.Errorf("failed to sync ASAR integrity for %s: %w", filepath.Base(asarPath), err)
 	}
 
+	if disableAll {
+		return fmt.Sprintf("Disabled in-app Cleaner UI in %s (opt-out active)", filepath.Base(asarPath)), nil
+	}
+	var disabled []string
+	if opts.DisablePanel {
+		disabled = append(disabled, "panel disabled")
+	}
+	if opts.DisableAccountPopover {
+		disabled = append(disabled, "account popover disabled")
+	}
+	if len(disabled) > 0 {
+		return fmt.Sprintf("Successfully injected in-app Multi-Account Switcher into %s (%s)", filepath.Base(asarPath), strings.Join(disabled, ", ")), nil
+	}
 	return fmt.Sprintf("Successfully injected in-app Multi-Account Switcher into %s", filepath.Base(asarPath)), nil
 }

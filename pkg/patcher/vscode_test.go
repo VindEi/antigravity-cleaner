@@ -121,3 +121,57 @@ func TestPatchVsCodeExtensionV114Minified(t *testing.T) {
 		t.Errorf("expected already patched on v1.14.0, got res: %s, err: %v", res2, err2)
 	}
 }
+
+func TestResolveHomebrewAgyWrapper(t *testing.T) {
+	root := t.TempDir()
+	verDir := filepath.Join(root, "Caskroom", "antigravity-cli", "1.6.0")
+	wrapDir := filepath.Join(verDir, ".homebrew-command-wrappers")
+	if err := os.MkdirAll(wrapDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	realBin := filepath.Join(verDir, "antigravity")
+	if err := os.WriteFile(realBin, []byte("\x7fELF"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(wrapDir, "agy")
+	script := "#!/bin/bash\nAGY_CLI_DISABLE_AUTO_UPDATE=\"true\" exec \"" + realBin + "\" \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := resolveHomebrewAgyWrapper(wrapper)
+	want, _ := filepath.EvalSymlinks(realBin)
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
+
+func TestPatchVSCodeAgyBackend(t *testing.T) {
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".gemini", "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Minimal ELF binary with cliGateX64 pattern
+	binData := make([]byte, 128)
+	copy(binData, "\x7fELF")
+	// Unpatched cliGateX64: 48 85 c0 0f 84 11 22 33 44 80 78 08 00 0f 85 55 66 77 88
+	copy(binData[64:], []byte{0x48, 0x85, 0xc0, 0x0f, 0x84, 0x11, 0x22, 0x33, 0x44, 0x80, 0x78, 0x08, 0x00, 0x0f, 0x85, 0x55, 0x66, 0x77, 0x88})
+	agyPath := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(agyPath, binData, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := patchVSCodeAgyBackend(home)
+	if err != nil {
+		t.Fatalf("patchVSCodeAgyBackend failed: %v", err)
+	}
+	if !strings.Contains(res, "Successfully patched") {
+		t.Fatalf("unexpected result: %s", res)
+	}
+
+	res2, err2 := patchVSCodeAgyBackend(home)
+	if err2 != nil || !strings.Contains(res2, "Already patched") {
+		t.Fatalf("expected Already patched on second run, got %q (err=%v)", res2, err2)
+	}
+}

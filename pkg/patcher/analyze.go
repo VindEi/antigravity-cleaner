@@ -68,5 +68,12 @@ func AnalyzeBinaryFile(binPath string) (string, error) {
 		}
 	}
 
+	// 4. Read-only SSD write-amplification mitigation status
+	if ssdResults, ssdErr := AnalyzeBinarySSDMitigationInBytes(data); ssdErr == nil && len(ssdResults) > 0 {
+		for _, r := range ssdResults {
+			lines = append(lines, fmt.Sprintf("  [%-9s] ssd-mitigation %s @ 0x%x", r.Status, r.Name, r.Offset))
+		}
+	}
+
 	return strings.Join(lines, "\n"), nil
 }

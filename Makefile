@@ -1,5 +1,5 @@
 APP_NAME := antigravity-cleaner
-VERSION := 5.7.1
+VERSION := 5.8.0
 BUILD_DIR := dist
 
 .PHONY: all build clean test release

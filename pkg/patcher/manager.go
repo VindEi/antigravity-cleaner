@@ -151,6 +151,19 @@ func PatchSingleLanguageServer(binPath string) (string, error) {
 		}
 	}
 
+	// Best-effort & self-retiring: reduce SQLite WAL page_size (32KB -> 4KB) and high-frequency
+	// command streamer / background ticker polling intervals to prevent SSD write amplification.
+	if ssdData, ssdResults, ssdChanged, ssdErr := PatchBinarySSDMitigationInBytes(patchedData); ssdErr == nil {
+		if ssdChanged {
+			patchedData = ssdData
+			if summary := SummarizeSSDBinaryResults(ssdResults, "unpatched"); summary != "" {
+				applied = append(applied, fmt.Sprintf("ssd-mitigation (%s)", summary))
+			}
+		} else if summary := SummarizeSSDBinaryResults(ssdResults, "patched"); summary != "" {
+			alreadyPatched = append(alreadyPatched, fmt.Sprintf("ssd-mitigation (%s)", summary))
+		}
+	}
+
 	if len(applied) == 0 {
 		if len(alreadyPatched) > 0 {
 			msg := fmt.Sprintf("Already patched: %s (%s)", filepath.Base(binPath), strings.Join(alreadyPatched, ", "))

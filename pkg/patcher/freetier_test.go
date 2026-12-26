@@ -349,3 +349,79 @@ func TestSelectedTierGateAmbiguousFailClosed(t *testing.T) {
 		t.Fatalf("expected ambiguous, got %q", res.Status)
 	}
 }
+
+func TestResolvePieRelaDynTextStart(t *testing.T) {
+	// Construct a minimal buffer containing a .rela.dyn table with:
+	//   entry 0 (moddataVA+0x00): r_offset = moddataVA, r_addend = pcHeaderVA
+	//   entry 1 (moddataVA+0xb0): r_offset = moddataVA+0xb0, r_addend = textVA + 0x100
+	const (
+		textVA     uint64 = 0x400000
+		textSize   int    = 0x2000
+		pcHeaderVA uint64 = 0x500000
+		moddataVA  uint64 = 0x600000
+		relaOff    int    = 0x100
+	)
+	buf := make([]byte, 0x400)
+	// Entry 0 at relaOff
+	binary.LittleEndian.PutUint64(buf[relaOff:relaOff+8], moddataVA)
+	binary.LittleEndian.PutUint64(buf[relaOff+8:relaOff+16], 8 /* R_X86_64_RELATIVE */)
+	binary.LittleEndian.PutUint64(buf[relaOff+16:relaOff+24], pcHeaderVA)
+	// Entry 1 at relaOff + 24
+	binary.LittleEndian.PutUint64(buf[relaOff+24:relaOff+32], moddataVA+0xb0)
+	binary.LittleEndian.PutUint64(buf[relaOff+32:relaOff+40], 8)
+	binary.LittleEndian.PutUint64(buf[relaOff+40:relaOff+48], textVA+0x100)
+
+	sections := []sectionMapping{
+		{name: ".text", off: 0, size: textSize, va: textVA},
+		{name: ".rela.dyn", off: relaOff, size: 48, va: 0x300000},
+	}
+
+	got := resolvePieRelaDynTextStart(buf, sections, pcHeaderVA)
+	if got != textVA+0x100 {
+		t.Fatalf("expected 0x%x, got 0x%x", textVA+0x100, got)
+	}
+}
+
+func TestX64ForwardLoopScopedSelectedTier(t *testing.T) {
+	// Construct a synthetic checkFreeTierEligibility function with:
+	//  - An unrelated early `je -> ret nil` at 0x04 (would cause ambiguity if unscoped)
+	//  - A forward-skip "free-tier" loop at 0x10..0x40 exiting to 0x50
+	//  - The scoped `je -> ret nil` gate at 0x60 -> 0x90
+	fn := make([]byte, 0xb0)
+	// 0x04: je 0x90
+	fn[0x04] = 0x0f
+	fn[0x05] = 0x84
+	binary.LittleEndian.PutUint32(fn[0x06:0x0a], uint32(0x90-(0x04+6)))
+	// 0x10: loop top -> exit je 0x50
+	fn[0x10] = 0x0f
+	fn[0x11] = 0x84
+	binary.LittleEndian.PutUint32(fn[0x12:0x16], uint32(0x50-(0x10+6)))
+	// 0x20: cmp rax, 9 (48 83 f8 09); jne +0x18 (75 18 -> 0x3e)
+	fn[0x20], fn[0x21], fn[0x22], fn[0x23] = 0x48, 0x83, 0xf8, 0x09
+	fn[0x24], fn[0x25] = 0x75, 0x18
+	copy(fn[0x26:], "free-tier")
+	// 0x31: cmp byte ptr [rax+8], ... -> je loopTop (0x10)
+	fn[0x31], fn[0x32], fn[0x33], fn[0x34] = 0x80, 0x78, 0x08, 0x72
+	fn[0x35] = 0x74
+	rel1 := int8(0x10 - (0x35 + 2))
+	fn[0x36] = byte(rel1)
+	// 0x3e: fwdTarget -> jmp loopTop (0x10)
+	fn[0x3e] = 0xeb
+	rel2 := int8(0x10 - (0x3e + 2))
+	fn[0x3f] = byte(rel2)
+	// 0x60: scoped selected-tier gate `je 0x90`
+	fn[0x60] = 0x0f
+	fn[0x61] = 0x84
+	binary.LittleEndian.PutUint32(fn[0x62:0x66], uint32(0x90-(0x60+6)))
+	// 0x90: xor eax, eax; ret
+	fn[0x90], fn[0x91], fn[0x92] = 0x31, 0xc0, 0xc3
+
+	res := analyzeX64FreeTierInRange(fn, FormatELF64, FuncRange{
+		Name:  "google3/authclient.checkFreeTierEligibility",
+		Start: 0,
+		End:   len(fn),
+	})
+	if res.Status != "unpatched" || res.BranchOffset != 0x60 {
+		t.Fatalf("expected scoped unpatched gate at 0x60, got %+v", res)
+	}
+}
